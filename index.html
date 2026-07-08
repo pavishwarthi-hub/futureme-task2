@@ -1,0 +1,167 @@
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+import pandas as pd
+import numpy as np
+import wandb
+
+# ----------------------------------------
+# Initialize Weights & Biases
+# ----------------------------------------
+wandb.init(
+    project="Factory-Telemetry-Classification",
+    name="MLP-BatchNorm-Dropout"
+)
+
+# ----------------------------------------
+# Device Configuration
+# ----------------------------------------
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("Using Device:", device)
+
+# ----------------------------------------
+# Custom Dataset
+# ----------------------------------------
+class TelemetryDataset(Dataset):
+
+    def __init__(self, csv_file):
+        data = pd.read_csv(csv_file)
+
+        self.X = data.iloc[:, :-1].values.astype(np.float32)
+        self.y = data.iloc[:, -1].values.astype(np.int64)
+
+    def __len__(self):
+        return len(self.X)
+
+    def __getitem__(self, index):
+        return (
+            torch.tensor(self.X[index]),
+            torch.tensor(self.y[index])
+        )
+
+# ----------------------------------------
+# Data Loader
+# ----------------------------------------
+dataset = TelemetryDataset("telemetry_data.csv")
+
+loader = DataLoader(
+    dataset,
+    batch_size=1024,
+    shuffle=True,
+    num_workers=4,
+    pin_memory=True,
+    persistent_workers=True
+)
+
+# ----------------------------------------
+# Deep MLP Model
+# ----------------------------------------
+class DeepMLP(nn.Module):
+
+    def __init__(self, input_size, num_classes):
+        super().__init__()
+
+        self.network = nn.Sequential(
+
+            nn.Linear(input_size, 512),
+            nn.BatchNorm1d(512),
+            nn.ReLU(),
+            nn.Dropout(0.4),
+
+            nn.Linear(512, 256),
+            nn.BatchNorm1d(256),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+
+            nn.Linear(256, 128),
+            nn.BatchNorm1d(128),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+
+            nn.Linear(128, 64),
+            nn.BatchNorm1d(64),
+            nn.ReLU(),
+
+            nn.Linear(64, num_classes)
+        )
+
+    def forward(self, x):
+        return self.network(x)
+
+# ----------------------------------------
+# Model
+# ----------------------------------------
+sample_features = dataset.X.shape[1]
+num_classes = len(np.unique(dataset.y))
+
+model = DeepMLP(sample_features, num_classes).to(device)
+
+# ----------------------------------------
+# Loss & Optimizer
+# ----------------------------------------
+criterion = nn.CrossEntropyLoss()
+
+optimizer = torch.optim.Adam(
+    model.parameters(),
+    lr=0.001
+)
+
+# ----------------------------------------
+# Training Loop
+# ----------------------------------------
+epochs = 20
+
+for epoch in range(epochs):
+
+    model.train()
+
+    total_loss = 0
+    correct = 0
+    total = 0
+
+    for features, labels in loader:
+
+        # Asynchronous GPU transfer
+        features = features.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+
+        optimizer.zero_grad()
+
+        outputs = model(features)
+
+        loss = criterion(outputs, labels)
+
+        loss.backward()
+
+        optimizer.step()
+
+        total_loss += loss.item()
+
+        _, predicted = torch.max(outputs, 1)
+
+        total += labels.size(0)
+
+        correct += (predicted == labels).sum().item()
+
+    accuracy = 100 * correct / total
+    avg_loss = total_loss / len(loader)
+
+    print(
+        f"Epoch {epoch+1}/{epochs} "
+        f"Loss={avg_loss:.4f} "
+        f"Accuracy={accuracy:.2f}%"
+    )
+
+    # Log metrics to WandB
+    wandb.log({
+        "Epoch": epoch + 1,
+        "Loss": avg_loss,
+        "Accuracy": accuracy
+    })
+
+# ----------------------------------------
+# Save Model
+# ----------------------------------------
+torch.save(model.state_dict(), "factory_mlp_model.pth")
+
+wandb.finish()
